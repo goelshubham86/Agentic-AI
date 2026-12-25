@@ -1,0 +1,324 @@
+{
+  "name": "Gmail - Subscription Intelligence",
+  "nodes": [
+    {
+      "id": "wh2",
+      "name": "Authenticated Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gmail-subscription-intelligence",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "auth2",
+      "name": "Validate webhook secret",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst expected = $env.WEBHOOK_AUTH_SECRET;\nconst headers = $json.headers || {};\nconst provided = headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '';\nif (!expected || provided !== expected) {\n  throw new Error('Unauthorized webhook');\n}\nconst body = $json.body || $json;\nreturn [{ json: { ...body, dry_run: body.dry_run !== false, authenticated: true } }];\n"
+      }
+    },
+    {
+      "id": "gmail2",
+      "name": "Fetch recent mail metadata",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 200,
+        "filters": {
+          "q": "newer_than:90d -in:sent -from:me -in:spam -in:trash -in:drafts"
+        },
+        "options": {
+          "downloadAttachments": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "gmail",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "stats2",
+      "name": "Build sender statistics",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        740,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst now = Date.now();\nconst bySender = {};\nconst ownEmail = String($env.REPORT_RECIPIENT_EMAIL || '').toLowerCase();\nfor (const item of $input.all()) {\n  const m = item.json;\n  const headers = {};\n  for (const h of (m.payload?.headers || m.headers || [])) headers[(h.name||'').toLowerCase()] = h.value;\n  const sender = (m.from || m.From || headers.from || 'unknown').toLowerCase();\n  if (ownEmail && sender.includes(ownEmail)) continue;\n  const subject = m.subject || m.Subject || '';\n  const ageDays = m.internalDate ? (now - Number(m.internalDate)) / 86400000 : 999;\n  bySender[sender] ||= { sender, emails_last_30_days: 0, emails_last_60_days: 0, emails_last_90_days: 0, list_unsubscribe: headers['list-unsubscribe'] || '', subjects: [] };\n  if (ageDays <= 90) bySender[sender].emails_last_90_days += 1;\n  if (ageDays <= 60) bySender[sender].emails_last_60_days += 1;\n  if (ageDays <= 30) bySender[sender].emails_last_30_days += 1;\n  if (subject) bySender[sender].subjects.push(subject);\n}\nreturn Object.values(bySender)\n  .filter(s => s.emails_last_90_days >= 3)\n  .map(s => ({ json: s }));\n"
+      }
+    },
+    {
+      "id": "ai2",
+      "name": "AI subscription analysis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONTROLLER_BASE_URL }}/v1/ai/subscriptions",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.WEBHOOK_AUTH_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ payload: $json }) }}"
+      }
+    },
+    {
+      "id": "guard2",
+      "name": "Protect transactional senders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1260,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst blocked = ['financial','bank','security','account','invoice','receipt','insurance','government'];\nreturn $input.all().map(item => {\n  const result = { ...(item.json.result || item.json) };\n  const sender = String(result.sender || '').toLowerCase();\n  if (blocked.some(word => sender.includes(word) || String(result.category||'').toLowerCase().includes(word))) {\n    result.recommendation = 'Keep';\n    result.approval_required = true;\n    result.reason = 'Transactional, financial, security, or account-related senders are never unsubscribed automatically.';\n  }\n  result.approval_required = true;\n  return { json: result };\n});\n"
+      }
+    },
+    {
+      "id": "store2",
+      "name": "Store recommendations",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1520,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nINSERT INTO gmail_intel.subscription_recommendations (\n sender, emails_last_30_days, emails_last_90_days, category, recommendation, reason, confidence, approval_required, status\n) VALUES ($1,$2,$3,$4,$5,$6,$7, TRUE, 'recommended')\n",
+        "options": {
+          "queryReplacement": "={{ [$json.sender, $json.emails_last_30_days, $json.emails_last_90_days, $json.category, $json.recommendation, $json.reason, $json.confidence] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    },
+    {
+      "id": "agg2",
+      "name": "Build subscription report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst rows = $('Protect transactional senders').all().map(item => item.json || {});\nconst esc = (value) => String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst senderEmail = (value) => {\n  const text = String(value || '');\n  const match = text.match(/<([^>]+)>/);\n  return (match ? match[1] : text).trim();\n};\nconst body = rows.map(row => {\n  const email = senderEmail(row.sender);\n  const href = email ? `https://mail.google.com/mail/u/0/#search/${encodeURIComponent('from:' + email)}` : '';\n  const link = href ? `<div><a href=\"${esc(href)}\">Open sender mail</a></div>` : '';\n  return `<tr>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\">${esc(row.sender)}${link}</td>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\">${esc(row.emails_last_30_days)}</td>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\">${esc(row.emails_last_90_days)}</td>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\">${esc(row.recommendation)}</td>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\">${esc(row.reason)}</td>\n</tr>`;\n}).join('');\nconst html = `<div style=\"font-family:Arial,Helvetica,sans-serif;color:#202124;line-height:1.5;max-width:760px\">\n<h1 style=\"font-size:22px;margin:0 0 12px\">Gmail Subscription Recommendations</h1>\n<p style=\"margin:0 0 16px;color:#5f6368\">Recommendation-only dry run. No unsubscribe actions were taken.</p>\n<p>${rows.length} sender(s) reviewed.</p>\n<table style=\"border-collapse:collapse;width:100%\">\n<tr>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">Sender</th>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">30 days</th>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">90 days</th>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">Recommendation</th>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">Reason</th>\n</tr>\n${body || '<tr><td colspan=\"5\" style=\"padding:8px 12px\">No recurring senders met the review threshold.</td></tr>'}\n</table>\n</div>`;\nreturn [{ json: { report_html: html, emails_processed: rows.length } }];\n"
+      }
+    },
+    {
+      "id": "mail2",
+      "name": "Send subscription report",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2020,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $env.REPORT_RECIPIENT_EMAIL }}",
+        "subject": "Gmail subscription recommendations",
+        "emailType": "html",
+        "message": "={{ $json.report_html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "gmail",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "done2",
+      "name": "Record completion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2260,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE gmail_intel.execution_history SET status='success', finished_at=NOW() WHERE execution_id=$1",
+        "options": {
+          "queryReplacement": "={{ [$('Validate webhook secret').first().json.execution_id] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Authenticated Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate webhook secret",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate webhook secret": {
+      "main": [
+        [
+          {
+            "node": "Fetch recent mail metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch recent mail metadata": {
+      "main": [
+        [
+          {
+            "node": "Build sender statistics",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build sender statistics": {
+      "main": [
+        [
+          {
+            "node": "AI subscription analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI subscription analysis": {
+      "main": [
+        [
+          {
+            "node": "Protect transactional senders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Protect transactional senders": {
+      "main": [
+        [
+          {
+            "node": "Store recommendations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store recommendations": {
+      "main": [
+        [
+          {
+            "node": "Build subscription report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build subscription report": {
+      "main": [
+        [
+          {
+            "node": "Send subscription report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send subscription report": {
+      "main": [
+        [
+          {
+            "node": "Record completion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Chicago",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "gmail-intelligence"
+    }
+  ]
+}

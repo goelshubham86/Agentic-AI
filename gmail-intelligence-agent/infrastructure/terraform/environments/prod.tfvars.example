@@ -1,0 +1,9 @@
+project_id                    = "your-gcp-project-id"
+region                        = "us-central1"
+environment                   = "prod"
+cloud_sql_tier                = "db-g1-small"
+cloud_sql_deletion_protection = true
+n8n_memory                    = "2Gi"
+dry_run                       = true
+operating_mode                = "recommendation_only"
+enable_monitoring_alerts      = true

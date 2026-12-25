@@ -1,0 +1,14 @@
+project_id                 = "your-gcp-project-id"
+region                     = "us-central1"
+environment                = "dev"
+name_prefix                = "gmail-intel"
+ai_provider                = "gemini"
+dry_run                    = true
+operating_mode             = "recommendation_only"
+cloud_sql_tier             = "db-f1-micro"
+cloud_sql_disk_size_gb     = 10
+n8n_memory                 = "2Gi"
+report_recipient_email     = ""
+alert_email                = ""
+controller_image           = ""
+cloud_sql_deletion_protection = true

@@ -1,0 +1,508 @@
+{
+  "name": "Gmail - AI Email Intelligence",
+  "nodes": [
+    {
+      "id": "wh1",
+      "name": "Authenticated Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gmail-email-intelligence",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "auth1",
+      "name": "Validate webhook secret",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst expected = $env.WEBHOOK_AUTH_SECRET;\nconst headers = $json.headers || {};\nconst provided = headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '';\nif (!expected || provided !== expected) {\n  throw new Error('Unauthorized webhook');\n}\nconst body = $json.body || $json;\nreturn [{ json: { ...body, dry_run: body.dry_run !== false, authenticated: true } }];\n"
+      }
+    },
+    {
+      "id": "gmail1",
+      "name": "Gmail - Fetch Unread Messages",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 50,
+        "filters": {
+          "q": "is:unread -in:spam -in:trash",
+          "includeSpamTrash": false
+        },
+        "options": {
+          "downloadAttachments": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "gmail",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "meta1",
+      "name": "Extract Metadata",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        700,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst items = $input.all();\nreturn items.map(item => {\n  const m = item.json;\n  const headers = {};\n  for (const h of (m.payload?.headers || m.headers || [])) {\n    headers[(h.name || '').toLowerCase()] = h.value;\n  }\n  const sender = m.from || m.From || headers.from || '';\n  const subject = m.subject || m.Subject || headers.subject || '';\n  const rawLabels = m.labels || m.labelIds || [];\n  const labels = rawLabels.map(label => (typeof label === 'string' ? label : (label.name || label.id || ''))).filter(Boolean);\n  const snippet = String(m.snippet || '').replace(/[\\u00ad\\u034f\\u200b-\\u200f\\u2028\\u2029\\u202a-\\u202e\\u2060-\\u206f\\ufeff]/g, ' ').replace(/\\s+/g, ' ').trim();\n  return { json: {\n    message_id: m.id,\n    thread_id: m.threadId,\n    sender,\n    sender_domain: (sender.split('@')[1] || '').replace('>', ''),\n    subject,\n    received_at: m.internalDate ? new Date(Number(m.internalDate)).toISOString() : null,\n    labels,\n    size_estimate: m.sizeEstimate || 0,\n    snippet,\n    list_unsubscribe: headers['list-unsubscribe'] || '',\n    body: m.text || snippet || '',\n    gmail_link: `https://mail.google.com/mail/u/0/#inbox/${m.id}`\n  }};\n});\n"
+      }
+    },
+    {
+      "id": "body1",
+      "name": "Extract Email Body",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        1180,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "get",
+        "messageId": "={{ $json.message_id }}",
+        "simple": true,
+        "options": {
+          "downloadAttachments": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "gmail",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "san1",
+      "name": "Sanitize HTML",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst metas = $('Extract Metadata').all().map(item => item.json);\nreturn $input.all().map((item, index) => {\n  const incoming = item.json || {};\n  const messageId = incoming.id || incoming.messageId || incoming.message_id;\n  const meta = metas.find(row => row.message_id === messageId) || metas[index] || {};\n  const raw = incoming.text || incoming.snippet || meta.body || '';\n  const sanitized = String(raw)\n    .replace(/<script[\\s\\S]*?<\\/script>/gi, ' ')\n    .replace(/<style[\\s\\S]*?<\\/style>/gi, ' ')\n    .replace(/<[^>]+>/g, ' ')\n    .replace(/[\\u00ad\\u034f\\u200b-\\u200f\\u2028\\u2029\\u202a-\\u202e\\u2060-\\u206f\\ufeff]/g, ' ')\n    .replace(/\\s+/g, ' ')\n    .trim()\n    .slice(0, 8000);\n  return { json: { ...meta, body: sanitized, mark_as_read: false } };\n});\n"
+      }
+    },
+    {
+      "id": "dup1",
+      "name": "Check Duplicate IDs",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1660,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT message_id FROM gmail_intel.processed_emails WHERE message_id = $1 AND processing_status = 'completed'",
+        "options": {
+          "queryReplacement": "={{ $json.message_id }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "dupcode1",
+      "name": "Decide duplicate",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst sanitizedItems = $('Sanitize HTML').all().map(item => item.json);\nconst lookups = $input.all().map(item => item.json || {});\nreturn sanitizedItems.map((sanitized, index) => ({\n  json: { ...sanitized, is_duplicate: Boolean(lookups[index] && lookups[index].message_id) }\n}));\n"
+      }
+    },
+    {
+      "id": "ai1",
+      "name": "AI Provider Abstraction",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2140,
+        200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONTROLLER_BASE_URL }}/v1/ai/classify",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.WEBHOOK_AUTH_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ payload: $json }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      }
+    },
+    {
+      "id": "val1",
+      "name": "Validate JSON",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2380,
+        200
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst required = ['message_id','sender','subject','category','priority','importance_score','summary','requires_action','recommended_action','unsubscribe_candidate','confidence'];\nconst originals = $('Decide duplicate').all().map(item => item.json);\nreturn $input.all().map(item => {\n  const result = item.json.result || item.json;\n  for (const key of required) {\n    if (result[key] === undefined || result[key] === null && key !== 'action_deadline') {\n      throw new Error('Invalid classification JSON: missing ' + key);\n    }\n  }\n  const original = originals.find(row => row.message_id === result.message_id) || {};\n  return { json: { ...original, classification: result, provider: item.json.provider, model: item.json.model } };\n});\n"
+      }
+    },
+    {
+      "id": "store1",
+      "name": "Store Results",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2620,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nINSERT INTO gmail_intel.processed_emails (\n  message_id, thread_id, sender, sender_domain, subject, received_at, size_estimate, list_unsubscribe, snippet, processing_status, last_processed_at, execution_id\n) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'completed', NOW(), $10)\nON CONFLICT (message_id) DO UPDATE SET processing_status='completed', last_processed_at=NOW();\nINSERT INTO gmail_intel.classification_results (\n  message_id, category, priority, importance_score, summary, requires_action, recommended_action, unsubscribe_candidate, confidence, ai_provider, ai_model, raw_response\n) VALUES ($1,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb)\nON CONFLICT (message_id) DO UPDATE SET category=EXCLUDED.category, summary=EXCLUDED.summary, created_at=NOW();\n",
+        "options": {
+          "queryReplacement": "={{ [$json.message_id, $json.thread_id, $json.sender, $json.sender_domain, $json.subject, $json.received_at, $json.size_estimate, $json.list_unsubscribe, $json.snippet, $('Validate webhook secret').first().json.execution_id, $json.classification.category, $json.classification.priority, $json.classification.importance_score, $json.classification.summary, $json.classification.requires_action, $json.classification.recommended_action, $json.classification.unsubscribe_candidate, $json.classification.confidence, $json.provider, $json.model, JSON.stringify($json.classification)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    },
+    {
+      "id": "agg1",
+      "name": "Aggregate Categories",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2860,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nfunction labelNames(item) {\n  const labels = item.labels || item.labelIds || [];\n  return labels.map(label => (typeof label === 'string' ? label : (label.name || label.id || ''))).filter(Boolean);\n}\nfunction gmailCategory(item) {\n  const labels = labelNames(item);\n  if (labels.includes('CATEGORY_PROMOTIONS')) return 'Promotions';\n  if (labels.includes('CATEGORY_SOCIAL')) return 'Social Notifications';\n  if (labels.includes('CATEGORY_UPDATES')) return 'Newsletters';\n  if (labels.includes('CATEGORY_PERSONAL')) return 'Personal';\n  if (labels.includes('CATEGORY_FORUMS')) return 'Other';\n  return 'Other';\n}\nfunction clean(value) {\n  return String(value || '').replace(/[\\u00ad\\u034f\\u200b-\\u200f\\u2028\\u2029\\u202a-\\u202e\\u2060-\\u206f\\ufeff]/g, ' ').replace(/\\s+/g, ' ').trim();\n}\nconst rows = $('Validate JSON').all().map(i => {\n  const item = i.json || {};\n  const classification = item.classification || {};\n  return {\n    message_id: classification.message_id || item.message_id || item.id,\n    sender: classification.sender || item.sender || item.From || item.from || '',\n    subject: classification.subject || item.subject || item.Subject || '',\n    category: classification.category || item.category || gmailCategory(item),\n    priority: classification.priority || item.priority || 'Low',\n    importance_score: classification.importance_score || item.importance_score || 0,\n    summary: clean(classification.summary || item.summary || item.snippet || ''),\n    requires_action: Boolean(classification.requires_action ?? item.requires_action),\n    recommended_action: classification.recommended_action || item.recommended_action || '',\n    unsubscribe_candidate: Boolean(classification.unsubscribe_candidate ?? item.unsubscribe_candidate),\n    snippet: clean(item.snippet || ''),\n  };\n});\nconst stats = {\n  total_unread: rows.length,\n  important_messages: rows.filter(r => (r.importance_score || 0) >= 7).length,\n  work_emails: rows.filter(r => r.category === 'Work').length,\n  financial_emails: rows.filter(r => ['Financial','Banking','Bills and Payments'].includes(r.category)).length,\n  promotional_emails: rows.filter(r => ['Promotions','Newsletters'].includes(r.category)).length,\n  emails_requiring_action: rows.filter(r => r.requires_action).length,\n};\nreturn [{ json: { classifications: rows, overall_statistics: stats, emails_processed: rows.length } }];\n"
+      }
+    },
+    {
+      "id": "sum1",
+      "name": "Generate Summary",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3100,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONTROLLER_BASE_URL }}/v1/ai/summarize",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.WEBHOOK_AUTH_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ payload: $json }) }}",
+        "options": {
+          "timeout": 120000
+        }
+      }
+    },
+    {
+      "id": "mail1",
+      "name": "Send Gmail Report",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        3340,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $env.REPORT_RECIPIENT_EMAIL }}",
+        "subject": "Gmail intelligence report",
+        "emailType": "html",
+        "message": "={{ $json.result.report_html || $json.report_html || $json.result.report_markdown || $json.report_markdown || '<p>No unread messages processed.</p>' }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "gmail",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "done1",
+      "name": "Record completion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        3580,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE gmail_intel.execution_history SET status='success', finished_at=NOW(), emails_processed=$2 WHERE execution_id=$1",
+        "options": {
+          "queryReplacement": "={{ [$('Validate webhook secret').first().json.execution_id, $('Aggregate Categories').first().json.emails_processed] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    },
+    {
+      "id": "note1",
+      "name": "Read-only note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        460,
+        80
+      ],
+      "parameters": {
+        "content": "Read-only workflow. Never mark messages as read. Never archive, trash, or unsubscribe. AI calls go through the controller so OpenAI/Gemini can be switched without editing this workflow.",
+        "height": 180,
+        "width": 360
+      }
+    }
+  ],
+  "connections": {
+    "Authenticated Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate webhook secret",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate webhook secret": {
+      "main": [
+        [
+          {
+            "node": "Gmail - Fetch Unread Messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gmail - Fetch Unread Messages": {
+      "main": [
+        [
+          {
+            "node": "Extract Metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Metadata": {
+      "main": [
+        [
+          {
+            "node": "Extract Email Body",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Email Body": {
+      "main": [
+        [
+          {
+            "node": "Sanitize HTML",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitize HTML": {
+      "main": [
+        [
+          {
+            "node": "Check Duplicate IDs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Duplicate IDs": {
+      "main": [
+        [
+          {
+            "node": "Decide duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Decide duplicate": {
+      "main": [
+        [
+          {
+            "node": "AI Provider Abstraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Provider Abstraction": {
+      "main": [
+        [
+          {
+            "node": "Validate JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate JSON": {
+      "main": [
+        [
+          {
+            "node": "Store Results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store Results": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Categories",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Categories": {
+      "main": [
+        [
+          {
+            "node": "Generate Summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Summary": {
+      "main": [
+        [
+          {
+            "node": "Send Gmail Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Gmail Report": {
+      "main": [
+        [
+          {
+            "node": "Record completion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Chicago",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "gmail-intelligence"
+    }
+  ]
+}

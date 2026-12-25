@@ -1,0 +1,48 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.p12
+credentials.json
+client_secret*.json
+token.json
+service-account*.json
+*-credentials.json
+
+# Terraform
+**/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.venv/
+venv/
+.python-version
+*.egg-info/
+.coverage
+htmlcov/
+
+# n8n local
+.n8n/
+n8n_data/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.log

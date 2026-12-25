@@ -1,0 +1,324 @@
+{
+  "name": "Gmail - Storage Intelligence",
+  "nodes": [
+    {
+      "id": "wh3",
+      "name": "Authenticated Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gmail-storage-intelligence",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "auth3",
+      "name": "Validate webhook secret",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst expected = $env.WEBHOOK_AUTH_SECRET;\nconst headers = $json.headers || {};\nconst provided = headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '';\nif (!expected || provided !== expected) {\n  throw new Error('Unauthorized webhook');\n}\nconst body = $json.body || $json;\nreturn [{ json: { ...body, dry_run: body.dry_run !== false, authenticated: true } }];\n"
+      }
+    },
+    {
+      "id": "gmail3",
+      "name": "Find large or old attachment mail",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        500,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "getAll",
+        "returnAll": false,
+        "limit": 50,
+        "filters": {
+          "q": "larger:10M has:attachment OR older_than:2y has:attachment OR larger:5M older_than:1y OR category:promotions older_than:6m OR has:attachment larger:20M"
+        },
+        "options": {
+          "downloadAttachments": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "gmail",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "meta3",
+      "name": "Extract size metadata",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        780,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nreturn $input.all().map(item => {\n  const m = item.json;\n  const parts = [];\n  const walk = (part) => {\n    if (!part) return;\n    if (part.filename) {\n      parts.push({ filename: part.filename, size: part.body?.size || 0 });\n    }\n    (part.parts || []).forEach(walk);\n  };\n  walk(m.payload);\n  const attachmentBytes = parts.reduce((sum, p) => sum + (p.size || 0), 0);\n  return { json: {\n    message_id: m.id,\n    sender: m.from || m.From || '',\n    subject: m.subject || m.Subject || '',\n    received_at: m.internalDate ? new Date(Number(m.internalDate)).toISOString() : null,\n    message_size_bytes: m.sizeEstimate || 0,\n    attachment_filenames: parts.map(p => p.filename),\n    attachment_sizes_bytes: parts.map(p => p.size || 0),\n    total_attachment_bytes: attachmentBytes,\n    estimated_recovery_bytes: attachmentBytes || m.sizeEstimate || 0\n  }};\n});\n"
+      }
+    },
+    {
+      "id": "ai3",
+      "name": "AI storage analysis",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1040,
+        300
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONTROLLER_BASE_URL }}/v1/ai/storage",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $env.WEBHOOK_AUTH_SECRET }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ payload: $json }) }}"
+      }
+    },
+    {
+      "id": "guard3",
+      "name": "Protect sensitive records",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1300,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst sources = $('Extract size metadata').all().map(item => item.json);\nreturn $input.all().map((item, index) => {\nconst resultJson = item.json.result || item.json;\nconst src = sources.find(row => row.message_id === resultJson.message_id) || sources[index] || {};\nconst result = { ...src, ...resultJson };\nconst text = `${result.subject || ''} ${result.sender || ''}`.toLowerCase();\nconst protectedWords = ['tax','w-2','1099','irs','statement','bank','insurance','medical','health','legal','uscis','immigration','passport','visa','security'];\nif (protectedWords.some(w => text.includes(w))) {\n  result.protected_category = true;\n  result.recommended_action = 'Keep';\n  result.reason = 'Protected financial, legal, medical, government, or security correspondence is never deleted automatically.';\n}\nreturn { json: result };\n});\n"
+      }
+    },
+    {
+      "id": "store3",
+      "name": "Store storage recommendations",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1560,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nINSERT INTO gmail_intel.storage_recommendations (\n message_id, sender, subject, received_at, message_size_bytes, total_attachment_bytes, importance, recommended_action, reason, protected_category, estimated_recovery_bytes, status\n) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'recommended')\n",
+        "options": {
+          "queryReplacement": "={{ [$json.message_id, $json.sender, $json.subject, $json.received_at, $json.message_size_bytes, $json.total_attachment_bytes, $json.importance, $json.recommended_action, $json.reason, $json.protected_category, $json.estimated_recovery_bytes] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    },
+    {
+      "id": "agg3",
+      "name": "Build storage report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1820,
+        300
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "\nconst rows = $('Protect sensitive records').all().map(item => item.json || {});\nconst esc = (value) => String(value || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst body = rows.map(row => {\n  const href = row.message_id ? `https://mail.google.com/mail/u/0/#all/${row.message_id}` : '';\n  const link = href ? `<div><a href=\"${esc(href)}\">Open in Gmail</a></div>` : '';\n  return `<tr>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\"><strong>${esc(row.subject || '(no subject)')}</strong><div style=\"color:#5f6368\">${esc(row.sender)}</div>${link}</td>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\">${esc(row.recommended_action)}</td>\n  <td style=\"padding:8px 12px;border-bottom:1px solid #e8eaed\">${esc(row.reason)}</td>\n</tr>`;\n}).join('');\nconst html = `<div style=\"font-family:Arial,Helvetica,sans-serif;color:#202124;line-height:1.5;max-width:760px\">\n<h1 style=\"font-size:22px;margin:0 0 12px\">Gmail Storage Recommendations</h1>\n<p style=\"margin:0 0 16px;color:#5f6368\">Recommendation-only dry run. No messages were deleted. Gmail storage is shared with Google Drive and Google Photos.</p>\n<p>${rows.length} message(s) reviewed.</p>\n<table style=\"border-collapse:collapse;width:100%\">\n<tr>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">Message</th>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">Recommendation</th>\n  <th align=\"left\" style=\"padding:8px 12px;border-bottom:2px solid #dadce0\">Reason</th>\n</tr>\n${body || '<tr><td colspan=\"3\" style=\"padding:8px 12px\">No large or old messages matched the storage search.</td></tr>'}\n</table>\n</div>`;\nreturn [{ json: { report_html: html, emails_processed: rows.length } }];\n"
+      }
+    },
+    {
+      "id": "mail3",
+      "name": "Send storage report",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        2060,
+        300
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $env.REPORT_RECIPIENT_EMAIL }}",
+        "subject": "Gmail storage recommendations",
+        "emailType": "html",
+        "message": "={{ $json.report_html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "gmail",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "id": "done3",
+      "name": "Record completion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2300,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE gmail_intel.execution_history SET status='success', finished_at=NOW() WHERE execution_id=$1",
+        "options": {
+          "queryReplacement": "={{ [$('Validate webhook secret').first().json.execution_id] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Authenticated Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate webhook secret",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate webhook secret": {
+      "main": [
+        [
+          {
+            "node": "Find large or old attachment mail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find large or old attachment mail": {
+      "main": [
+        [
+          {
+            "node": "Extract size metadata",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract size metadata": {
+      "main": [
+        [
+          {
+            "node": "AI storage analysis",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI storage analysis": {
+      "main": [
+        [
+          {
+            "node": "Protect sensitive records",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Protect sensitive records": {
+      "main": [
+        [
+          {
+            "node": "Store storage recommendations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store storage recommendations": {
+      "main": [
+        [
+          {
+            "node": "Build storage report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build storage report": {
+      "main": [
+        [
+          {
+            "node": "Send storage report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send storage report": {
+      "main": [
+        [
+          {
+            "node": "Record completion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Chicago",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "gmail-intelligence"
+    }
+  ]
+}

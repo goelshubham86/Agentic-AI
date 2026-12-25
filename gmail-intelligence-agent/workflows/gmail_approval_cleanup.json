@@ -1,0 +1,276 @@
+{
+  "name": "Gmail - Approval and Cleanup",
+  "nodes": [
+    {
+      "id": "wh4",
+      "name": "Authenticated Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gmail-approval-cleanup",
+        "responseMode": "onReceived",
+        "options": {}
+      }
+    },
+    {
+      "id": "auth4",
+      "name": "Validate webhook secret",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst expected = $env.WEBHOOK_AUTH_SECRET;\nconst headers = $json.headers || {};\nconst provided = headers['x-webhook-secret'] || headers['X-Webhook-Secret'] || '';\nif (!expected || provided !== expected) {\n  throw new Error('Unauthorized webhook');\n}\nconst body = $json.body || $json;\nreturn [{ json: { ...body, dry_run: body.dry_run !== false, authenticated: true } }];\n"
+      }
+    },
+    {
+      "id": "mode4",
+      "name": "Enforce recommendation-only mode",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        300
+      ],
+      "parameters": {
+        "jsCode": "\nconst dryRun = $env.DRY_RUN !== 'false';\nconst mode = $env.OPERATING_MODE || 'recommendation_only';\nif (dryRun || mode !== 'approval_enabled') {\n  return [{ json: { skipped: true, reason: 'Destructive Gmail actions are disabled. DRY_RUN=true and recommendation_only mode are the defaults.', dry_run: true } }];\n}\nreturn [{ json: { skipped: false, dry_run: false } }];\n"
+      }
+    },
+    {
+      "id": "if4",
+      "name": "Skip if dry run",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        760,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "combinator": "and",
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.skipped }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "looseTypeValidation": true
+      }
+    },
+    {
+      "id": "load4",
+      "name": "Load approved actions",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1020,
+        180
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM gmail_intel.user_approvals WHERE decision='approve' AND execution_status='pending'"
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    },
+    {
+      "id": "exec4",
+      "name": "Execute approved Gmail action",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        180
+      ],
+      "parameters": {
+        "jsCode": "\n// Gmail mutations are intentionally not executed in this node.\n// After DRY_RUN is disabled and operating mode is approval_enabled, replace this\n// with native Gmail nodes for archive / trash / label, one approved item at a time.\nconst item = $json;\nreturn [{ json: { ...item, execution_status: 'blocked_until_explicit_enablement', note: 'No Gmail modification performed.' } }];\n"
+      }
+    },
+    {
+      "id": "audit4",
+      "name": "Write audit record",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1540,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nINSERT INTO gmail_intel.audit_logs (event_type, actor, target_type, target_id, action, outcome, dry_run, details)\nVALUES ('approval_workflow', 'n8n', 'workflow', $1, 'review', 'completed', TRUE, $2::jsonb)\n",
+        "options": {
+          "queryReplacement": "={{ [$('Validate webhook secret').first().json.execution_id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    },
+    {
+      "id": "done4",
+      "name": "Record completion",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1800,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE gmail_intel.execution_history SET status='success', finished_at=NOW() WHERE execution_id=$1",
+        "options": {
+          "queryReplacement": "={{ [$('Validate webhook secret').first().json.execution_id] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "pg",
+          "name": "Gmail Intel Postgres"
+        }
+      }
+    },
+    {
+      "id": "note4",
+      "name": "Approval safety",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        500,
+        60
+      ],
+      "parameters": {
+        "content": "Approval workflow. Default mode never archives, trashes, or unsubscribes. Permanent deletion is not implemented. Approved trash uses Gmail Trash only after explicit enablement.",
+        "height": 160,
+        "width": 380
+      }
+    }
+  ],
+  "connections": {
+    "Authenticated Webhook": {
+      "main": [
+        [
+          {
+            "node": "Validate webhook secret",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate webhook secret": {
+      "main": [
+        [
+          {
+            "node": "Enforce recommendation-only mode",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enforce recommendation-only mode": {
+      "main": [
+        [
+          {
+            "node": "Skip if dry run",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Skip if dry run": {
+      "main": [
+        [
+          {
+            "node": "Write audit record",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load approved actions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load approved actions": {
+      "main": [
+        [
+          {
+            "node": "Execute approved Gmail action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Execute approved Gmail action": {
+      "main": [
+        [
+          {
+            "node": "Write audit record",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write audit record": {
+      "main": [
+        [
+          {
+            "node": "Record completion",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Chicago",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "gmail-intelligence"
+    }
+  ]
+}
